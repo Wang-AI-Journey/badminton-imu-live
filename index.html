@@ -194,6 +194,8 @@
         <div class="kpi"><div class="k">前臂内旋/外旋 wy</div><div class="v" id="kWy">-- °/s</div></div>
         <div class="kpi"><div class="k">挥拍面倾角 (0=垂直)</div><div class="v" id="kTilt">-- °</div></div>
         <div class="kpi"><div class="k">与最佳拍相似度</div><div class="v" id="kSim">--</div></div>
+        <div class="kpi"><div class="k">峰窗触球冲击 jerk</div><div class="v" id="kJerk">-- g</div></div>
+        <div class="kpi"><div class="k">强触球累计 (≥4g)</div><div class="v" id="kStrongHit">0 拍</div></div>
       </div>
     </div>
 
@@ -234,7 +236,14 @@
         <span style="margin-left:8px;color:var(--muted);">模型</span>
         <button id="btnModelCNN" class="active" style="padding:3px 8px;font-size:11px;">CNN V1.2(推荐)</button>
         <button id="btnModelMLP" style="padding:3px 8px;font-size:11px;">MLP V1.2</button>
-        <span style="margin-left:auto;">💡 V1.2 (6+1, N=566) · 连抽可调冷却至 0.45s</span>
+        <label style="margin-left:8px;">触球过滤 jerk
+          <input type="range" id="jerkRange" min="0" max="6" step="0.5" value="0" />
+          <b id="jerkVal" style="color:var(--text);">关闭</b>
+        </label>
+        <button id="btnJerkOff" class="active" style="padding:3px 8px;font-size:11px;">空挥/全收 (0g)</button>
+        <button id="btnJerkSoft" style="padding:3px 8px;font-size:11px;">滤纯移动 (1.5g)</button>
+        <button id="btnJerkHard" style="padding:3px 8px;font-size:11px;">仅强触球 (4g)</button>
+        <span style="margin-left:auto;">💡 V1.2 (6+1, N=566) · 缓存上限 2000 条 · 冷却可调 0.45s</span>
       </div>
     </div>
   </div>
@@ -250,6 +259,7 @@
             <span class="big-num" id="totalShots">0</span>
             <span class="pill">已拦截噪声 <b id="noiseBlocked">0</b></span>
             <span class="pill">已滤尾峰 <b id="tailBlocked">0</b></span>
+            <span class="pill">无冲击滤 <b id="impactBlocked">0</b></span>
             <span class="pill">专项 <b id="targetLabel">自由模式</b></span>
           </div>
         </div>
@@ -262,13 +272,13 @@
     <div class="card" style="flex:1;display:flex;flex-direction:column;">
       <div class="card-h">
         <span class="card-t">实时检测日志（最新在最前）</span>
-        <span class="pill" id="logSummary">0 条记录</span>
+        <span class="pill" id="logSummary">0 / 2000 条</span>
       </div>
       <div class="log-scroll" style="flex:1;">
         <table>
           <thead>
             <tr>
-              <th>#</th><th>时间</th><th>识别</th><th>实际(点选纠错)</th><th>置信</th><th>|ω|</th><th>wy</th><th>相似</th>
+              <th>#</th><th>时间</th><th>识别</th><th>实际(点选纠错)</th><th>置信</th><th>|ω|</th><th>wy</th><th>jerk</th><th>相似</th>
             </tr>
           </thead>
           <tbody id="logBody"></tbody>
@@ -279,8 +289,8 @@
 </div>
 
 <footer>
-  <span>算法：V1.2（6+1 类，N=566 清洗版）双引擎可切（<code>Tiny 1D-CNN</code> 6,583 参数 / <code>Feat_MLP</code> 1,607 参数，纯 JS 离线直跑 + DOM 主峰门控）· V1.0/V1.1 基准保留不动</span>
-  <span>若用真机蓝牙：请使用 Chrome / Edge 并通过 <code>启动实时原型.cmd</code>（<code>http://localhost:8765</code>）打开；关闭 WT 上位机占用。</span>
+  <span>算法：V1.2（6+1 类，N=566 清洗版，模型参数零改动）· 工具层 V1.2.2：2000 条缓存 + 全轴解回绕 + 峰窗 <code>jerk</code> 触球过滤开关</span>
+  <span>若用真机蓝牙：请使用 Android 原生 Edge / Chrome；首次联网加载后支持离线 PWA 启动。</span>
 </footer>
 
 <script>
@@ -566,22 +576,28 @@ function diagnoseShot(clsName, seg, feat) {
 }
 
 // === App State ===
+const LOG_CAP = 2000;
 const app = {
   trigThr: 150,
   cooldownSec: 0.75,
-  modelMode: "cnn_v1_2", // default: Tiny 1D-CNN V1.2 (6+1 classes, N=569)
+  jerkThr: 0.0, // 0 = OFF (dry-swing compatible); 1.5 = filter pure movement; 4.0 = strong impacts only
+  modelMode: "cnn_v1_2", // default: Tiny 1D-CNN V1.2 (6+1 classes, N=566)
   voiceOn: false,
   targetClass: null,
   counts: Object.fromEntries(CLASSES.filter(c => c !== "背景噪声").map(c => [c, 0])),
   totalShots: 0,
+  strongHits: 0,
   noiseBlocked: 0,
   tailBlocked: 0,
+  impactBlocked: 0,
   wrapFixed: 0,
+  accWrapFixed: 0,
   logs: [],
   // Live streaming buffers
   ring: [],       // up to 300 frames of [ax,ay,az,wx,wy,wz,ex,ey,ez]
   wHist: [],      // matching |w|
-  prevWy: 0,
+  prevAcc: [0, 0, 0],
+  prevGyr: [0, 0, 0],
   // Frame counter & causal detector state
   sampleSeq: 0,
   rxCount: 0,
@@ -623,13 +639,28 @@ renderCountGrid();
 // === Ingest One 100Hz Sample ===
 function ingestSample(sample) {
   // sample: [ax, ay, az, wx, wy, wz, ex, ey, ez]
-  // Real-time wy negative int16 wraparound guard (-2000°/s -> +1999°/s)
-  if (sample[4] > 1800 && app.prevWy < -1000) {
-    sample[4] = -2000.0;
+  // Real-time ALL-axis int16 negative-limit wraparound guard (matches imu_core.py!)
+  // Must run BEFORE jerk computation so wraparounds never masquerade as >30g ball impacts!
+  let wrappedHere = false;
+  for (let a = 0; a < 3; a++) {
+    if (sample[a] > 14.0 && app.prevAcc[a] < -10.0) {
+      sample[a] = -16.0;
+      app.accWrapFixed++;
+      wrappedHere = true;
+    }
+    app.prevAcc[a] = sample[a];
+  }
+  for (let g = 3; g < 6; g++) {
+    if (sample[g] > 1800.0 && app.prevGyr[g - 3] < -1000.0) {
+      sample[g] = -2000.0;
+      wrappedHere = true;
+    }
+    app.prevGyr[g - 3] = sample[g];
+  }
+  if (wrappedHere) {
     app.wrapFixed++;
     document.getElementById("pWrap").textContent = app.wrapFixed;
   }
-  app.prevWy = sample[4];
 
   const wm = Math.hypot(sample[3], sample[4], sample[5]);
   app.ring.push(sample);
@@ -706,20 +737,44 @@ function speak(text) {
   } catch (_) {}
 }
 
+function computeJerkWin(seg) {
+  // Vector acceleration jump ||a[t]-a[t-1]|| (g/10ms) in [PRE-10, PRE+10] around |w| peak
+  let jMax = 0;
+  const s = Math.max(1, PRE - 10), e = Math.min(seg.length - 1, PRE + 10);
+  for (let i = s; i <= e; i++) {
+    const dx = seg[i][0] - seg[i-1][0];
+    const dy = seg[i][1] - seg[i-1][1];
+    const dz = seg[i][2] - seg[i-1][2];
+    const j = Math.hypot(dx, dy, dz);
+    if (j > jMax) jMax = j;
+  }
+  return jMax;
+}
+
 function runInference(seg, peakSeq) {
   const t0 = performance.now();
   const feat = extractFeatures29(seg);
+  const jerkWin = computeJerkWin(seg);
   const res = (app.modelMode === "cnn_v1_2") ? cnnForward(seg) : mlpForward(feat);
   const dtMs = performance.now() - t0;
   const diag = diagnoseShot(res.clsName, seg, feat);
 
   const nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  const isNoise = res.clsName === "背景噪声";
-  if (isNoise) {
+  const isModelNoise = res.clsName === "背景噪声";
+  const isImpactFiltered = (!isModelNoise && app.jerkThr > 0 && jerkWin < app.jerkThr);
+  const isNoise = isModelNoise || isImpactFiltered;
+  if (isModelNoise) {
     app.noiseBlocked++;
     document.getElementById("noiseBlocked").textContent = app.noiseBlocked;
+  } else if (isImpactFiltered) {
+    app.impactBlocked++;
+    document.getElementById("impactBlocked").textContent = app.impactBlocked;
   } else {
     app.totalShots++;
+    if (jerkWin >= 4.0) {
+      app.strongHits++;
+      document.getElementById("kStrongHit").textContent = `${app.strongHits} 拍`;
+    }
     if (typeof peakSeq === "number") app.lastRealShotSeq = peakSeq;
     app.counts[res.clsName]++;
     document.getElementById("totalShots").textContent = app.totalShots;
@@ -735,20 +790,25 @@ function runInference(seg, peakSeq) {
   }
   const top2Name = CLASSES[top2Idx];
   const sp = document.getElementById("spotlight");
-  const col = CLASS_COLORS[res.clsName] || "#38bdf8";
+  const col = isImpactFiltered ? "#f59e0b" : (CLASS_COLORS[res.clsName] || "#38bdf8");
   sp.style.borderLeftColor = col;
   sp.classList.remove("flash"); void sp.offsetWidth; sp.classList.add("flash");
   const sc = document.getElementById("spotClass");
-  sc.textContent = isNoise ? "已拦截 · 背景噪声" : res.clsName;
+  sc.textContent = isModelNoise ? "已拦截 · 背景噪声" : (isImpactFiltered ? `无冲击过滤 · ${res.clsName}` : res.clsName);
   sc.style.color = col;
-  document.getElementById("spotSub").textContent = `置信度 ${(res.conf*100).toFixed(1)}% · 次选：${top2Name} ${(top2Val*100).toFixed(1)}% · 耗时 ${dtMs.toFixed(2)} ms`;
-  document.getElementById("spotTip").textContent = (app.targetClass && !isNoise && res.clsName !== app.targetClass)
-    ? `⚠ 专项偏离：当前目标「${app.targetClass}」，识别为「${res.clsName}」`
-    : diag.tip;
+  document.getElementById("spotSub").textContent = `置信度 ${(res.conf*100).toFixed(1)}% · 次选：${top2Name} ${(top2Val*100).toFixed(1)}% · jerk ${jerkWin.toFixed(1)}g · ${dtMs.toFixed(2)} ms`;
+  document.getElementById("spotTip").textContent = isImpactFiltered
+    ? `⚡ jerk ${jerkWin.toFixed(1)}g < 门限 ${app.jerkThr.toFixed(1)}g，已判定为非触球（仍保留日志供导出分析）`
+    : ((app.targetClass && !isNoise && res.clsName !== app.targetClass)
+      ? `⚠ 专项偏离：当前目标「${app.targetClass}」，识别为「${res.clsName}」`
+      : diag.tip);
 
   document.getElementById("kW").textContent = `${feat[0].toFixed(0)} °/s`;
   document.getElementById("kWy").textContent = `${feat[9]>=0?'+':''}${feat[9].toFixed(0)} °/s`;
   document.getElementById("kTilt").textContent = `${feat[19].toFixed(0)} °`;
+  const kj = document.getElementById("kJerk");
+  kj.textContent = `${jerkWin.toFixed(1)} g`;
+  kj.className = "v " + (jerkWin >= 4.0 ? "good" : (jerkWin >= 1.5 ? "warn" : ""));
   const ks = document.getElementById("kSim");
   if (diag.sim == null) { ks.textContent = "--"; ks.className = "v"; }
   else {
@@ -756,7 +816,7 @@ function runInference(seg, peakSeq) {
     ks.className = "v " + (diag.sim >= 0.90 ? "good" : diag.sim >= 0.78 ? "warn" : "bad");
   }
 
-  // Push log WITH full 150x9 waveform, 29 features & probabilities for error analysis
+  // Push log WITH full 150x9 waveform, 29 features, jerkWin & probabilities for error analysis
   const probsObj = {};
   for (let i = 0; i < CLASSES.length; i++) probsObj[CLASSES[i]] = Number(res.probs[i].toFixed(4));
   const segCompact = seg.map(f => f.map(v => Number(v.toFixed(3))));
@@ -764,16 +824,16 @@ function runInference(seg, peakSeq) {
   const newSeq = app.logs.length ? app.logs[0].seq + 1 : 1;
   app.logs.unshift({
     seq: newSeq, time: nowStr, tsIso: new Date().toISOString(),
-    cls: res.clsName, isNoise, top2: top2Name, top2Conf: Number(top2Val.toFixed(4)),
+    cls: res.clsName, isNoise, isImpactFiltered, top2: top2Name, top2Conf: Number(top2Val.toFixed(4)),
     trueLabel: "",
     conf: res.conf, probs: probsObj,
-    wMax: feat[0], wyPk: feat[9], tilt: feat[19],
+    wMax: feat[0], wyPk: feat[9], tilt: feat[19], jerkWin: Number(jerkWin.toFixed(3)),
     sim: diag.sim, dtMs, tip: diag.tip,
-    fs: app.curFs, trigThr: app.trigThr, cooldownSec: app.cooldownSec,
+    fs: app.curFs, trigThr: app.trigThr, cooldownSec: app.cooldownSec, jerkThr: app.jerkThr,
     model: app.modelMode,
     feat: featCompact, seg: segCompact
   });
-  if (app.logs.length > 300) app.logs.pop();
+  if (app.logs.length > LOG_CAP) app.logs.pop();
   renderLogs();
 }
 
@@ -800,12 +860,13 @@ function renderLogs() {
       <td>${(r.conf*100).toFixed(0)}%</td>
       <td>${r.wMax.toFixed(0)}</td>
       <td>${r.wyPk>=0?'+':''}${r.wyPk.toFixed(0)}</td>
+      <td style="color:${r.jerkWin>=4?'#34d399':(r.isImpactFiltered?'#fbbf24':'#94a3b8')};">${r.jerkWin!=null?r.jerkWin.toFixed(1):'--'}</td>
       <td>${r.sim==null?'--':(r.sim*100).toFixed(0)+'%'}</td>
     </tr>`;
   }).join("");
   const errCnt = app.logs.filter(r => r.trueLabel && r.trueLabel !== r.cls).length;
   const tagCnt = app.logs.filter(r => r.trueLabel).length;
-  document.getElementById("logSummary").textContent = tagCnt ? `${app.logs.length} 条 · 已标 ${tagCnt} / 错 ${errCnt}` : `${app.logs.length} 条记录`;
+  document.getElementById("logSummary").textContent = tagCnt ? `${app.logs.length} / ${LOG_CAP} · 已标 ${tagCnt} / 错 ${errCnt}` : `${app.logs.length} / ${LOG_CAP} 条`;
 }
 
 // === Live Waveform Canvas ===
@@ -1029,21 +1090,36 @@ document.getElementById("btnClearTarget").onclick = () => {
   document.getElementById("targetLabel").textContent = "自由模式";
   renderCountGrid();
 };
+function setJerkThr(v) {
+  app.jerkThr = v;
+  document.getElementById("jerkRange").value = v;
+  document.getElementById("jerkVal").textContent = v > 0 ? `${v.toFixed(1)}g` : "关闭";
+  document.getElementById("btnJerkOff").classList.toggle("active", v === 0);
+  document.getElementById("btnJerkSoft").classList.toggle("active", v === 1.5);
+  document.getElementById("btnJerkHard").classList.toggle("active", v === 4.0);
+}
+document.getElementById("jerkRange").oninput = e => setJerkThr(Number(e.target.value));
+document.getElementById("btnJerkOff").onclick = () => setJerkThr(0.0);
+document.getElementById("btnJerkSoft").onclick = () => setJerkThr(1.5);
+document.getElementById("btnJerkHard").onclick = () => setJerkThr(4.0);
 document.getElementById("btnReset").onclick = () => {
-  app.totalShots = 0; app.noiseBlocked = 0; app.tailBlocked = 0; app.wrapFixed = 0; app.logs = [];
+  app.totalShots = 0; app.strongHits = 0; app.noiseBlocked = 0; app.tailBlocked = 0; app.impactBlocked = 0;
+  app.wrapFixed = 0; app.accWrapFixed = 0; app.logs = [];
   app.lastRealShotSeq = -999; app.lastTriggerSeq = -999;
   for (const k of Object.keys(app.counts)) app.counts[k] = 0;
   document.getElementById("totalShots").textContent = "0";
+  document.getElementById("kStrongHit").textContent = "0 拍";
   document.getElementById("noiseBlocked").textContent = "0";
   document.getElementById("tailBlocked").textContent = "0";
+  document.getElementById("impactBlocked").textContent = "0";
   document.getElementById("pWrap").textContent = "0";
   renderCountGrid(); renderLogs();
 };
 document.getElementById("btnExport").onclick = () => {
   if (!app.logs.length) return showBanner("暂无检测记录可导出。");
-  const head = "序号,时间,识别类别,实际类别,置信度,次选类别,次选置信度,合成峰值_dps,内旋峰值wy_dps,挥拍面倾角_deg,相似度,推理耗时_ms,提示\n";
+  const head = "序号,时间,识别类别,实际类别,置信度,次选类别,次选置信度,合成峰值_dps,内旋峰值wy_dps,挥拍面倾角_deg,触球冲击jerk_g,无冲击过滤,相似度,推理耗时_ms,提示\n";
   const rows = app.logs.slice().reverse().map(r =>
-    `${r.seq},${r.time},${r.cls},${r.trueLabel},${(r.conf*100).toFixed(1)}%,${r.top2},${(r.top2Conf*100).toFixed(1)}%,${r.wMax.toFixed(1)},${r.wyPk.toFixed(1)},${r.tilt.toFixed(1)},${r.sim==null?'':(r.sim*100).toFixed(1)+'%'},${r.dtMs.toFixed(3)},"${r.tip}"`
+    `${r.seq},${r.time},${r.cls},${r.trueLabel},${(r.conf*100).toFixed(1)}%,${r.top2},${(r.top2Conf*100).toFixed(1)}%,${r.wMax.toFixed(1)},${r.wyPk.toFixed(1)},${r.tilt.toFixed(1)},${r.jerkWin!=null?r.jerkWin.toFixed(2):''},${r.isImpactFiltered?'1':'0'},${r.sim==null?'':(r.sim*100).toFixed(1)+'%'},${r.dtMs.toFixed(3)},"${r.tip}"`
   ).join("\n");
   const blob = new Blob(["\uFEFF" + head + rows], { type: "text/csv;charset=utf-8" });
   const a = document.createElement("a");
@@ -1054,11 +1130,12 @@ document.getElementById("btnExport").onclick = () => {
 document.getElementById("btnExportWave").onclick = () => {
   if (!app.logs.length) return showBanner("暂无检测记录可导出。");
   const payload = {
-    schema: "badminton_live_waveforms_v1",
+    schema: "badminton_live_waveforms_v1_2_2",
     exported_at: new Date().toISOString(),
     channels: ["ax","ay","az","wx","wy","wz","ex","ey","ez"],
     classes: CLASSES,
     pre_frames: PRE, post_frames: POST, win_frames: WIN, dt_sec: DT,
+    log_cap: LOG_CAP, acc_wrap_fixed: app.accWrapFixed, jerk_thr_g: app.jerkThr,
     feature_names: MLP_DATA.feature_names || null,
     count: app.logs.length,
     records: app.logs.slice().reverse()

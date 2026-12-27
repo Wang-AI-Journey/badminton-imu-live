@@ -1,4 +1,4 @@
-const CACHE_NAME = "badminton-imu-v1-2-1";
+const CACHE_NAME = "badminton-imu-v1-2-2";
 const ASSETS = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
